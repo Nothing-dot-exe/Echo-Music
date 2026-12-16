@@ -27,6 +27,9 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
       val version = inputData.getString("version") ?: "unknown"
       val fileSize = inputData.getString("file_size") ?: ""
 
+      DownloadNotificationManager.initialize(context)
+      setProgress(workDataOf("progress" to 0f, "version" to version))
+
       try {
         val startingNotification =
           DownloadNotificationManager.getDownloadStartingNotification(version, fileSize)
@@ -47,8 +50,10 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
         val url = URL(apkUrl)
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "GET"
+        connection.instanceFollowRedirects = true
+        connection.setRequestProperty("User-Agent", "Echo-Music-Android")
         connection.connectTimeout = 15000
-        connection.readTimeout = 15000
+        connection.readTimeout = 30000
         connection.connect()
 
         if (connection.responseCode != HttpURLConnection.HTTP_OK) {
@@ -62,7 +67,7 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
           return@withContext Result.failure()
         }
 
-        val fileLength = connection.contentLength
+        val fileLength = connection.contentLengthLong
         val inputStream = connection.inputStream
 
         val downloadDir =
@@ -73,7 +78,10 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
 
         val isZip = apkUrl.contains("nightly.link") || apkUrl.endsWith(".zip")
         val downloadFile =
-          if (isZip) File(downloadDir, "echo_temp.zip") else File(downloadDir, "echomusic.apk")
+          if (isZip) File(downloadDir, "echo_temp.zip") else File(downloadDir, "echomusic.apk.part")
+        if (downloadFile.exists()) {
+          downloadFile.delete()
+        }
         val outputStream = FileOutputStream(downloadFile)
 
         val buffer = ByteArray(8192)
@@ -97,10 +105,10 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
           totalBytesRead += bytesRead
 
           if (fileLength > 0) {
-            val progress = (totalBytesRead.toFloat() / fileLength.toFloat() * 100).toInt()
+            val progress = ((totalBytesRead.toFloat() / fileLength.toFloat()) * 100).toInt().coerceIn(0, 100)
             val currentTime = System.currentTimeMillis()
 
-            if (progress > lastProgress && currentTime - lastNotificationTime >= 1000) {
+            if (progress > lastProgress && currentTime - lastNotificationTime >= 500) {
               lastProgress = progress
               lastNotificationTime = currentTime
 
@@ -114,7 +122,7 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
                 progressNotification,
               )
 
-              setProgress(workDataOf("progress" to progress.toFloat() / 100f))
+              setProgress(workDataOf("progress" to progress.toFloat() / 100f, "version" to version))
             }
           }
         }
@@ -158,7 +166,15 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
             }
             targetApkFile
           } else {
-            downloadFile
+            val targetApkFile = File(downloadDir, "echomusic.apk")
+            if (targetApkFile.exists()) {
+              targetApkFile.delete()
+            }
+            if (!downloadFile.renameTo(targetApkFile)) {
+              downloadFile.copyTo(targetApkFile, overwrite = true)
+              downloadFile.delete()
+            }
+            targetApkFile
           }
 
         if (version.startsWith("nightly-r")) {
@@ -173,7 +189,12 @@ class UpdateDownloadWorker(private val context: Context, workerParams: WorkerPar
 
         DownloadNotificationManager.showDownloadComplete(version, finalFile.absolutePath)
 
-        Result.success(workDataOf("file_path" to finalFile.absolutePath))
+        Result.success(
+          workDataOf(
+            "file_path" to finalFile.absolutePath,
+            "version" to version,
+          ),
+        )
       } catch (e: IOException) {
         DownloadNotificationManager.showDownloadFailed(
           version,

@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Observer
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavHostController
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -104,6 +107,82 @@ import org.json.JSONObject
 
 data class ChangelogSection(val title: String, val items: List<String>)
 
+const val UPDATE_DOWNLOAD_WORK_NAME = "update_download"
+
+/**
+ * Starts (or replaces) the background APK download for [version] via WorkManager.
+ */
+fun startUpdateDownload(
+  context: Context,
+  version: String,
+  apkUrl: String?,
+  fileSize: String = "",
+) {
+  DownloadNotificationManager.initialize(context)
+  val urlToDownload =
+    apkUrl?.takeIf { it.isNotBlank() }
+      ?: "https://github.com/EchoMusicApp/Echo-Music/releases/download/$version/EchoMusic.apk"
+
+  val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+
+  val downloadRequest =
+    OneTimeWorkRequestBuilder<UpdateDownloadWorker>()
+      .setInputData(
+        workDataOf(
+          "apk_url" to urlToDownload,
+          "version" to version,
+          "file_size" to fileSize,
+        ),
+      )
+      .setConstraints(constraints)
+      .setBackoffCriteria(
+        BackoffPolicy.EXPONENTIAL,
+        10,
+        java.util.concurrent.TimeUnit.SECONDS,
+      )
+      .addTag(UPDATE_DOWNLOAD_WORK_NAME)
+      .build()
+
+  WorkManager.getInstance(context)
+    .enqueueUniqueWork(
+      UPDATE_DOWNLOAD_WORK_NAME,
+      ExistingWorkPolicy.REPLACE,
+      downloadRequest,
+    )
+}
+
+/**
+ * Launches Android's package installer for [file], or redirects to Unknown App Sources settings
+ * if the user has not yet granted install permission. Returns true if the installer was launched.
+ */
+fun installApk(context: Context, file: File): Boolean {
+  if (!file.exists()) return false
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+    val intent =
+      Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    context.startActivity(intent)
+    return false
+  }
+  val uri = FileProvider.getUriForFile(context, "${context.packageName}.FileProvider", file)
+  val installIntent =
+    Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(uri, "application/vnd.android.package-archive")
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+  ContextCompat.startActivity(context, installIntent, null)
+  return true
+}
+
+internal fun isWorkForVersion(workInfo: WorkInfo, targetVersion: String): Boolean {
+  val workVersion =
+    workInfo.outputData.getString("version") ?: workInfo.progress.getString("version")
+  return workVersion == null || workVersion == targetVersion
+}
+
 sealed class EchoUpdateStatus {
   object Idle : EchoUpdateStatus()
 
@@ -128,53 +207,70 @@ sealed class EchoUpdateStatus {
 @Composable
 fun UpdateScreen(navController: NavHostController) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val scope = rememberCoroutineScope()
   var status by remember {
-    mutableStateOf<EchoUpdateStatus>(EchoUpdateStatus.NoUpdate(BuildConfig.VERSION_NAME))
+    mutableStateOf<EchoUpdateStatus>(EchoUpdateStatus.Checking)
   }
   var isDownloading by remember { mutableStateOf(false) }
   var downloadProgress by remember { mutableStateOf(0f) }
   var isDownloadComplete by remember { mutableStateOf(false) }
   var downloadedFile by remember { mutableStateOf<File?>(null) }
+  var pendingAutoInstall by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
 
   val currentVersion = BuildConfig.VERSION_NAME
-  val autoUpdateCheckEnabled = getAutoUpdateCheckSetting(context)
 
   LaunchedEffect(Unit) { DownloadNotificationManager.initialize(context) }
 
-  LaunchedEffect(Unit) {
-    WorkManager.getInstance(context)
-      .getWorkInfosForUniqueWorkLiveData("update_download")
-      .observeForever { workInfos ->
-        val workInfo = workInfos?.firstOrNull() ?: return@observeForever
+  val targetVersion = (status as? EchoUpdateStatus.Available)?.version
 
-        when (workInfo.state) {
-          WorkInfo.State.RUNNING -> {
+  DisposableEffect(lifecycleOwner, targetVersion) {
+    val liveData =
+      WorkManager.getInstance(context).getWorkInfosForUniqueWorkLiveData(UPDATE_DOWNLOAD_WORK_NAME)
+    val observer = Observer<List<WorkInfo>> { workInfos ->
+      val workInfo = workInfos?.firstOrNull() ?: return@Observer
+
+      when (workInfo.state) {
+        WorkInfo.State.ENQUEUED,
+        WorkInfo.State.RUNNING -> {
+          if (targetVersion == null || isWorkForVersion(workInfo, targetVersion)) {
             isDownloading = true
+            isDownloadComplete = false
             downloadProgress = workInfo.progress.getFloat("progress", 0f)
           }
-          WorkInfo.State.SUCCEEDED -> {
-            isDownloading = false
-            isDownloadComplete = true
-            val filePath = workInfo.outputData.getString("file_path")
-            if (filePath != null) {
-              downloadedFile = File(filePath)
-            }
-          }
-          WorkInfo.State.FAILED -> {
-            isDownloading = false
-            scope.launch {
-              snackbarHostState.showSnackbar(context.getString(R.string.download_failed))
-            }
-          }
-          WorkInfo.State.CANCELLED -> {
-            isDownloading = false
-            downloadProgress = 0f
-          }
-          else -> {}
         }
+        WorkInfo.State.SUCCEEDED -> {
+          isDownloading = false
+          val matchesVersion = targetVersion == null || isWorkForVersion(workInfo, targetVersion)
+          val filePath = workInfo.outputData.getString("file_path")
+          val file = filePath?.let(::File)?.takeIf { it.exists() }
+          if (matchesVersion && file != null) {
+            isDownloadComplete = true
+            downloadedFile = file
+            if (pendingAutoInstall) {
+              pendingAutoInstall = false
+              installApk(context, file)
+            }
+          }
+        }
+        WorkInfo.State.FAILED -> {
+          isDownloading = false
+          pendingAutoInstall = false
+          scope.launch {
+            snackbarHostState.showSnackbar(context.getString(R.string.download_failed))
+          }
+        }
+        WorkInfo.State.CANCELLED -> {
+          isDownloading = false
+          pendingAutoInstall = false
+          downloadProgress = 0f
+        }
+        else -> {}
       }
+    }
+    liveData.observe(lifecycleOwner, observer)
+    onDispose { liveData.removeObserver(observer) }
   }
 
   LaunchedEffect(isDownloadComplete, downloadedFile) {
@@ -190,7 +286,7 @@ fun UpdateScreen(navController: NavHostController) {
   fun triggerUpdateCheck() {
     status = EchoUpdateStatus.Checking
     scope.launch {
-      delay(1000L)
+      delay(400L)
       checkForUpdate(
         context = context,
         onSuccess = { tag, isAvailable, changelog, size, date, description, imageUrl, apkUrl ->
@@ -221,11 +317,7 @@ fun UpdateScreen(navController: NavHostController) {
     }
   }
 
-  LaunchedEffect(Unit) {
-    if (autoUpdateCheckEnabled) {
-      triggerUpdateCheck()
-    }
-  }
+  LaunchedEffect(Unit) { triggerUpdateCheck() }
 
   val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
@@ -318,62 +410,17 @@ fun UpdateScreen(navController: NavHostController) {
                         downloadProgress = 0f
                         return@AnimatedActionButton
                       }
-                      file.let { f ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          if (!context.packageManager.canRequestPackageInstalls()) {
-                            val intent =
-                              Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                                .apply { data = Uri.parse("package:${context.packageName}") }
-                            context.startActivity(intent)
-                            return@let
-                          }
-                        }
-                        val uri =
-                          FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.FileProvider",
-                            file,
-                          )
-                        val installIntent =
-                          Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          }
-                        ContextCompat.startActivity(context, installIntent, null)
-                      }
+                      installApk(context, file)
                     } else {
-                      val urlToDownload =
-                        currentStatus.apkUrl
-                          ?: "https://github.com/EchoMusicApp/Echo-Music/releases/download/${currentStatus.version}/echomusic.apk"
-
-                      val constraints =
-                        Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-
-                      val downloadRequest =
-                        OneTimeWorkRequestBuilder<UpdateDownloadWorker>()
-                          .setInputData(
-                            workDataOf(
-                              "apk_url" to urlToDownload,
-                              "version" to currentStatus.version,
-                              "file_size" to currentStatus.size,
-                            ),
-                          )
-                          .setConstraints(constraints)
-                          .setBackoffCriteria(
-                            BackoffPolicy.EXPONENTIAL,
-                            10,
-                            java.util.concurrent.TimeUnit.SECONDS,
-                          )
-                          .addTag("update_download")
-                          .build()
-                      WorkManager.getInstance(context)
-                        .enqueueUniqueWork(
-                          "update_download",
-                          ExistingWorkPolicy.REPLACE,
-                          downloadRequest,
-                        )
+                      pendingAutoInstall = true
                       isDownloading = true
+                      downloadProgress = 0f
+                      startUpdateDownload(
+                        context = context,
+                        version = currentStatus.version,
+                        apkUrl = currentStatus.apkUrl,
+                        fileSize = currentStatus.size,
+                      )
                     }
                   },
                   modifier = Modifier.weight(1f),
@@ -632,8 +679,8 @@ private fun formatGitHubDate(githubDate: String): String =
   }
 
 fun isNewerVersion(latestVersion: String, currentVersion: String): Boolean {
-  val latestVersionClean = latestVersion.removePrefix("b").removePrefix("v")
-  val currentVersionClean = currentVersion.removePrefix("b").removePrefix("v")
+  val latestVersionClean = latestVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
+  val currentVersionClean = currentVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
 
   val latestParts = latestVersionClean.split(".").map { it.toIntOrNull() ?: 0 }
   val currentParts = currentVersionClean.split(".").map { it.toIntOrNull() ?: 0 }
@@ -674,15 +721,15 @@ suspend fun checkForUpdate(
 ) {
   withContext(Dispatchers.IO) {
     try {
-      val url = URL("https://api.github.com/repos/EchoMusicApp/Echo-Music/releases/latest")
-      val json = url.openStream().bufferedReader().use { it.readText() }
+      val json =
+        openTimedStream("https://api.github.com/repos/EchoMusicApp/Echo-Music/releases/latest")
+          .bufferedReader()
+          .use { it.readText() }
       val targetRelease = JSONObject(json)
 
       val currentVersion = BuildConfig.VERSION_NAME
       val targetTagName = targetRelease.getString("tag_name")
-      val currentClean = currentVersion.removePrefix("b").removePrefix("v").trim()
-      val targetClean = targetTagName.removePrefix("b").removePrefix("v").trim()
-      val shouldShow = currentClean != targetClean
+      val shouldShow = isNewerVersion(targetTagName, currentVersion)
 
       if (shouldShow) {
         val tagWithPrefix = targetRelease.getString("tag_name")
@@ -692,11 +739,12 @@ suspend fun checkForUpdate(
         var description: String? = null
         var imageUrl: String? = null
         try {
-          val changelogUrl =
-            URL(
-              "https://github.com/EchoMusicApp/Echo-Music/releases/download/$tagWithPrefix/changelog.json",
-            )
-          val changelogJson = changelogUrl.openStream().bufferedReader().use { it.readText() }
+          val changelogJson =
+            openTimedStream(
+                "https://github.com/EchoMusicApp/Echo-Music/releases/download/$tagWithPrefix/changelog.json",
+              )
+              .bufferedReader()
+              .use { it.readText() }
           val changelogData = JSONObject(changelogJson)
 
           description = changelogData.optString("description").takeIf { it.isNotEmpty() }

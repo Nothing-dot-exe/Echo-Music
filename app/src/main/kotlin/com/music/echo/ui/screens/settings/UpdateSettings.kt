@@ -1,5 +1,6 @@
 package echo.music.iad1tya.ui.screens.settings
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,18 +37,20 @@ import echo.music.iad1tya.LocalPlayerAwareWindowInsets
 import echo.music.iad1tya.R
 import echo.music.iad1tya.echomusic.component.UpdateInfoDialog
 import echo.music.iad1tya.echomusic.updater.autoClearOldApks
+import echo.music.iad1tya.echomusic.updater.clearDownloadedApks
 import echo.music.iad1tya.echomusic.updater.getAutoUpdateCheckSetting
-import echo.music.iad1tya.echomusic.updater.getBetaUpdatesSetting
 import echo.music.iad1tya.echomusic.updater.getDownloadedApkCount
 import echo.music.iad1tya.echomusic.updater.getUpdateAvailableState
 import echo.music.iad1tya.echomusic.updater.getUpdateNotificationsSetting
+import echo.music.iad1tya.echomusic.updater.saveAutoUpdateCheckSetting
+import echo.music.iad1tya.echomusic.updater.saveUpdateNotificationsSetting
+import echo.music.iad1tya.ui.component.EchoSwitch
 import echo.music.iad1tya.ui.component.IconButton
 import echo.music.iad1tya.ui.component.Material3SettingsGroup
 import echo.music.iad1tya.ui.component.Material3SettingsItem
 import echo.music.iad1tya.ui.utils.backToMain
 import echo.music.iad1tya.ui.utils.parseMarkdownToSections
 import echo.music.iad1tya.ui.utils.parseSimpleMarkdown
-import echo.music.iad1tya.ui.utils.safeOpenUri
 import org.json.JSONObject
 
 /**
@@ -65,14 +68,13 @@ fun UpdateSettings(
   scrollBehavior: TopAppBarScrollBehavior,
   highlightKey: String? = null,
 ) {
-  val scrollState = androidx.compose.foundation.rememberScrollState()
+  val scrollState = rememberScrollState()
 
   val context = LocalContext.current
   var autoUpdateEnabled by remember { mutableStateOf(getAutoUpdateCheckSetting(context)) }
   var updateNotificationsEnabled by remember {
     mutableStateOf(getUpdateNotificationsSetting(context))
   }
-  var betaUpdatesEnabled by remember { mutableStateOf(getBetaUpdatesSetting(context)) }
   val isUpdateAvailable = getUpdateAvailableState(context) && autoUpdateEnabled
   var apkCount by remember { mutableStateOf(getDownloadedApkCount(context)) }
   var showInfoDialog by remember { mutableStateOf(false) }
@@ -84,11 +86,16 @@ fun UpdateSettings(
 
     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
       try {
-        val url =
-          java.net.URL("https://api.github.com/repos/EchoMusicApp/Echo-Music/releases/latest")
-        val json = url.openStream().bufferedReader().use { it.readText() }
+        val connection =
+          (java.net.URL("https://api.github.com/repos/EchoMusicApp/Echo-Music/releases/latest")
+              .openConnection() as java.net.URLConnection)
+            .apply {
+              connectTimeout = 15_000
+              readTimeout = 15_000
+            }
+        val json = connection.getInputStream().bufferedReader().use { it.readText() }
         val targetRelease = JSONObject(json)
-        releaseNotes = targetRelease.getString("body")
+        releaseNotes = targetRelease.optString("body").takeIf { it.isNotBlank() }
       } catch (e: Exception) {
         e.printStackTrace()
       }
@@ -114,39 +121,91 @@ fun UpdateSettings(
 
     Spacer(modifier = Modifier.height(16.dp))
 
+    val systemItems = buildList {
+      add(
+        Material3SettingsItem(
+          isHighlighted = (highlightKey == stringResource(R.string.system_update)),
+          icon = painterResource(R.drawable.update),
+          title = { Text(stringResource(R.string.system_update)) },
+          description = {
+            if (isUpdateAvailable) {
+              Text(
+                text = "New update is available — tap to update",
+                color = MaterialTheme.colorScheme.error,
+              )
+            } else {
+              Text(stringResource(R.string.version, BuildConfig.VERSION_NAME))
+            }
+          },
+          showBadge = isUpdateAvailable,
+          onClick = { navController.navigate("update") },
+        ),
+      )
+      add(
+        Material3SettingsItem(
+          icon = painterResource(R.drawable.network_update),
+          title = { Text(stringResource(R.string.auto_update_check)) },
+          description = { Text(stringResource(R.string.auto_update_check_subtitle)) },
+          trailingContent = {
+            EchoSwitch(
+              checked = autoUpdateEnabled,
+              onCheckedChange = { enabled ->
+                autoUpdateEnabled = enabled
+                saveAutoUpdateCheckSetting(context, enabled)
+              },
+            )
+          },
+          onClick = {
+            val next = !autoUpdateEnabled
+            autoUpdateEnabled = next
+            saveAutoUpdateCheckSetting(context, next)
+          },
+        ),
+      )
+      add(
+        Material3SettingsItem(
+          icon = painterResource(R.drawable.notification),
+          title = { Text(stringResource(R.string.update_notifications)) },
+          description = { Text(stringResource(R.string.update_notifications_subtitle)) },
+          trailingContent = {
+            EchoSwitch(
+              checked = updateNotificationsEnabled,
+              onCheckedChange = { enabled ->
+                updateNotificationsEnabled = enabled
+                saveUpdateNotificationsSetting(context, enabled)
+              },
+            )
+          },
+          onClick = {
+            val next = !updateNotificationsEnabled
+            updateNotificationsEnabled = next
+            saveUpdateNotificationsSetting(context, next)
+          },
+        ),
+      )
+      if (apkCount > 0) {
+        add(
+          Material3SettingsItem(
+            icon = painterResource(R.drawable.delete),
+            title = { Text(stringResource(R.string.clear_downloaded_updates)) },
+            description = { Text(stringResource(R.string.clear_downloaded_updates_desc)) },
+            onClick = {
+              clearDownloadedApks(context)
+              apkCount = getDownloadedApkCount(context)
+              Toast.makeText(context, R.string.clear_downloaded_updates, Toast.LENGTH_SHORT).show()
+            },
+          ),
+        )
+      }
+    }
+
     Material3SettingsGroup(
       scrollState = scrollState,
       title = stringResource(R.string.app_updates_title),
-      items =
-        listOf(
-          Material3SettingsItem(
-            isHighlighted = (highlightKey == stringResource(R.string.system_update)),
-            icon = painterResource(R.drawable.update),
-            title = { Text(stringResource(R.string.system_update)) },
-            description = {
-              if (isUpdateAvailable) {
-                Text(
-                  text = "New update is available",
-                  color = androidx.compose.ui.graphics.Color.Red,
-                )
-              } else {
-                Text(stringResource(R.string.version, BuildConfig.VERSION_NAME))
-              }
-            },
-            onClick = {
-              context.safeOpenUri("https://echomusic.fun")
-            },
-          ),
-        ),
+      items = systemItems,
     )
 
-    Text(
-      text =
-        "To download updates, you will be redirected to our official site containing ads. This helps fund the app's development. Thank you for your support!",
-      style = MaterialTheme.typography.bodySmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
-    )
+    Spacer(modifier = Modifier.height(16.dp))
 
     releaseNotes?.let { notes ->
       echo.music.iad1tya.ui.component.PreferenceGroupTitle(title = "What's New")

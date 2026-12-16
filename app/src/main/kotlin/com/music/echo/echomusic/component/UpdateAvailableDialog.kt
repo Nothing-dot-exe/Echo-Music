@@ -2,30 +2,48 @@ package echo.music.iad1tya.echomusic.component
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Observer
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import echo.music.iad1tya.R
 import echo.music.iad1tya.echomusic.updater.ChangelogSection
+import echo.music.iad1tya.echomusic.updater.UPDATE_DOWNLOAD_WORK_NAME
+import echo.music.iad1tya.echomusic.updater.installApk
+import echo.music.iad1tya.echomusic.updater.isWorkForVersion
+import echo.music.iad1tya.echomusic.updater.startUpdateDownload
 import echo.music.iad1tya.ui.utils.parseMarkdownToSections
 import echo.music.iad1tya.ui.utils.parseSimpleMarkdown
-import echo.music.iad1tya.ui.utils.safeOpenUri
+import java.io.File
 import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
 
 /**
- * Displays a dialog informing the user that a newer version of the application is available.
+ * Displays a dialog informing the user that a newer version of the application is available,
+ * with built-in one-tap APK download, progress tracking, and installation.
  *
  * @param version The latest version tag or display string.
  * @param changelog Pre-parsed structured changelog sections, if available.
  * @param description Raw release description or fallback Markdown text.
+ * @param apkUrl Direct APK download URL from GitHub Releases, if available.
+ * @param size Human-readable APK size in MB, if available.
  * @param onDismiss Invoked when the user dismisses the dialog.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -34,9 +52,66 @@ fun UpdateAvailableDialog(
   version: String,
   changelog: List<ChangelogSection>,
   description: String?,
+  apkUrl: String? = null,
+  size: String = "",
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  var isDownloading by remember { mutableStateOf(false) }
+  var downloadProgress by remember { mutableFloatStateOf(0f) }
+  var downloadedFile by remember { mutableStateOf<File?>(null) }
+  var downloadFailed by remember { mutableStateOf(false) }
+  var pendingAutoInstall by remember { mutableStateOf(false) }
+
+  DisposableEffect(lifecycleOwner, version) {
+    val liveData =
+      WorkManager.getInstance(context).getWorkInfosForUniqueWorkLiveData(UPDATE_DOWNLOAD_WORK_NAME)
+    val observer = Observer<List<WorkInfo>> { workInfos ->
+      val workInfo = workInfos?.firstOrNull() ?: return@Observer
+      when (workInfo.state) {
+        WorkInfo.State.ENQUEUED,
+        WorkInfo.State.RUNNING -> {
+          if (isWorkForVersion(workInfo, version)) {
+            isDownloading = true
+            downloadFailed = false
+            downloadProgress = workInfo.progress.getFloat("progress", 0f)
+          }
+        }
+        WorkInfo.State.SUCCEEDED -> {
+          isDownloading = false
+          val filePath = workInfo.outputData.getString("file_path")
+          val file = filePath?.let(::File)?.takeIf { it.exists() }
+          if (isWorkForVersion(workInfo, version) && file != null) {
+            downloadedFile = file
+            downloadFailed = false
+            if (pendingAutoInstall) {
+              pendingAutoInstall = false
+              installApk(context, file)
+            }
+          }
+        }
+        WorkInfo.State.FAILED -> {
+          if (isWorkForVersion(workInfo, version)) {
+            isDownloading = false
+            pendingAutoInstall = false
+            downloadFailed = true
+          }
+        }
+        WorkInfo.State.CANCELLED -> {
+          isDownloading = false
+          pendingAutoInstall = false
+          downloadProgress = 0f
+        }
+        else -> {}
+      }
+    }
+    liveData.observe(lifecycleOwner, observer)
+    onDispose { liveData.removeObserver(observer) }
+  }
+
+  val isDownloadComplete = downloadedFile?.exists() == true
+
   val cardShape =
     AbsoluteSmoothCornerShape(
       cornerRadiusTL = 30.dp,
@@ -104,6 +179,13 @@ fun UpdateAvailableDialog(
               style = MaterialTheme.typography.titleLarge,
               fontWeight = FontWeight.Bold,
             )
+            if (size.isNotBlank()) {
+              Text(
+                text = stringResource(R.string.update_size_v, size),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
           }
         }
 
@@ -181,6 +263,40 @@ fun UpdateAvailableDialog(
           }
         }
 
+        if (isDownloading) {
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text =
+                if (downloadProgress > 0f) {
+                  stringResource(R.string.downloading_percent, (downloadProgress * 100).toInt())
+                } else {
+                  stringResource(R.string.downloading_update)
+                },
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            if (downloadProgress > 0f) {
+              LinearProgressIndicator(
+                progress = { downloadProgress },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+              )
+            } else {
+              LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+              )
+            }
+          }
+        } else if (downloadFailed) {
+          Text(
+            text = stringResource(R.string.download_failed),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
@@ -190,17 +306,39 @@ fun UpdateAvailableDialog(
             onClick = onDismiss,
             shape = actionShape,
           ) {
-            Text(text = "Next time")
+            Text(text = if (isDownloading) stringResource(R.string.later) else "Next time")
           }
           Spacer(modifier = Modifier.width(8.dp))
           Button(
+            enabled = !isDownloading,
             onClick = {
-              onDismiss()
-              context.safeOpenUri("https://echomusic.fun")
+              val readyFile = downloadedFile
+              if (readyFile != null && readyFile.exists()) {
+                installApk(context, readyFile)
+              } else {
+                downloadedFile = null
+                downloadFailed = false
+                downloadProgress = 0f
+                isDownloading = true
+                pendingAutoInstall = true
+                startUpdateDownload(
+                  context = context,
+                  version = version,
+                  apkUrl = apkUrl,
+                  fileSize = size,
+                )
+              }
             },
             shape = actionShape,
           ) {
-            Text(text = "Update")
+            Text(
+              text =
+                when {
+                  isDownloading -> "${(downloadProgress * 100).toInt()}%"
+                  isDownloadComplete -> stringResource(R.string.install)
+                  else -> stringResource(R.string.update_available)
+                },
+            )
           }
         }
       }

@@ -267,6 +267,7 @@ class MainActivity : ComponentActivity() {
     const val ACTION_SEARCH = "echo.music.iad1tya.action.SEARCH"
     const val ACTION_LIBRARY = "echo.music.iad1tya.action.LIBRARY"
     const val ACTION_RECOGNITION = "echo.music.iad1tya.action.RECOGNITION"
+    const val ACTION_OPEN_UPDATE = "echo.music.iad1tya.action.OPEN_UPDATE"
     const val ACTION_NOW_PLAYING = "echo.music.iad1tya.action.NOW_PLAYING"
     const val ACTION_QUEUE = "echo.music.iad1tya.action.QUEUE"
     const val ACTION_OUTPUT_SWITCHER = "echo.music.iad1tya.action.OUTPUT_SWITCHER"
@@ -370,6 +371,7 @@ class MainActivity : ComponentActivity() {
     if (::navController.isInitialized) {
       handleDeepLinkIntent(intent, navController)
       handleRecognitionIntent(intent, navController)
+      handleUpdateIntent(intent, navController)
       handleAssistantSearchIntent(intent, navController)
     } else {
       pendingIntent = intent
@@ -543,6 +545,10 @@ class MainActivity : ComponentActivity() {
     var availableUpdateDescription by remember {
       androidx.compose.runtime.mutableStateOf<String?>(null)
     }
+    var availableUpdateApkUrl by remember {
+      androidx.compose.runtime.mutableStateOf<String?>(null)
+    }
+    var availableUpdateSize by remember { androidx.compose.runtime.mutableStateOf("") }
     var whatsNewInfo by remember {
       androidx.compose.runtime.mutableStateOf<echo.music.iad1tya.echomusic.updater.WhatsNewInfo?>(
         null,
@@ -582,7 +588,7 @@ class MainActivity : ComponentActivity() {
         delay(2000L)
         checkForUpdate(
           context = context,
-          onSuccess = { latestVersion, isAvailable, changelog, _, _, description, _, _ ->
+          onSuccess = { latestVersion, isAvailable, changelog, size, _, description, _, apkUrl ->
             val currentVersion = BuildConfig.VERSION_NAME
             Log.d(
               "UpdateCheck",
@@ -594,6 +600,8 @@ class MainActivity : ComponentActivity() {
               availableUpdateVersion = latestVersion
               availableUpdateChangelog = changelog
               availableUpdateDescription = description
+              availableUpdateApkUrl = apkUrl
+              availableUpdateSize = size
               showUpdateDialog = true
             }
 
@@ -784,6 +792,8 @@ class MainActivity : ComponentActivity() {
           version = availableUpdateVersion,
           changelog = availableUpdateChangelog,
           description = availableUpdateDescription,
+          apkUrl = availableUpdateApkUrl,
+          size = availableUpdateSize,
           onDismiss = { showUpdateDialog = false },
         )
       } else {
@@ -1175,6 +1185,7 @@ class MainActivity : ComponentActivity() {
           if (pendingIntent != null) {
             handleDeepLinkIntent(pendingIntent!!, navController)
             handleRecognitionIntent(pendingIntent!!, navController)
+            handleUpdateIntent(pendingIntent!!, navController)
             handleAssistantSearchIntent(pendingIntent!!, navController)
             pendingIntent = null
           } else if (
@@ -1184,6 +1195,8 @@ class MainActivity : ComponentActivity() {
             handleDeepLinkIntent(intent, navController)
           } else if (intent != null && intent.action == ACTION_RECOGNITION) {
             handleRecognitionIntent(intent, navController)
+          } else if (intent != null && intent.action == ACTION_OPEN_UPDATE) {
+            handleUpdateIntent(intent, navController)
           } else if (
             intent != null &&
               intent.action == android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH
@@ -1202,6 +1215,8 @@ class MainActivity : ComponentActivity() {
                 handleDeepLinkIntent(newIntent, navController)
               } else if (newIntent.action == ACTION_RECOGNITION) {
                 handleRecognitionIntent(newIntent, navController)
+              } else if (newIntent.action == ACTION_OPEN_UPDATE) {
+                handleUpdateIntent(newIntent, navController)
               } else if (
                 newIntent.action == android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH
               ) {
@@ -2316,6 +2331,14 @@ class MainActivity : ComponentActivity() {
     navController.navigate(if (autoStart) "recognition?autoStart=true" else "recognition") {
       launchSingleTop = true
     }
+  }
+
+  private fun handleUpdateIntent(
+    intent: Intent,
+    navController: NavHostController,
+  ) {
+    if (intent.action != ACTION_OPEN_UPDATE) return
+    navController.navigate("update") { launchSingleTop = true }
   }
 
   private fun handleAssistantSearchIntent(
