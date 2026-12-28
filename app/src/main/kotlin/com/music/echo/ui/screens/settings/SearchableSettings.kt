@@ -1450,7 +1450,12 @@ fun getAllSearchableSettings(): List<SearchableSetting> {
       "Integrations",
       "settings/integrations/listen_together",
     ),
-    SearchableSetting("Apple Music Inspired", null, "Appearance › Player style", "settings/appearance/section/player"),
+    SearchableSetting(
+      "Apple Music Inspired",
+      null,
+      "Appearance › Player style",
+      "settings/appearance/section/player",
+    ),
     SearchableSetting(
       stringResource(R.string.version, BuildConfig.VERSION_NAME),
       stringResource(R.string.version_desc),
@@ -1498,8 +1503,18 @@ fun getAllSearchableSettings(): List<SearchableSetting> {
       "Content",
       "settings/content",
     ),
-    SearchableSetting("Hide volume slider", null, "Appearance › Player style", "settings/appearance/section/player"),
-    SearchableSetting("Show codec on player", null, "Appearance › Player style", "settings/appearance/section/player"),
+    SearchableSetting(
+      "Hide volume slider",
+      null,
+      "Appearance › Player style",
+      "settings/appearance/section/player",
+    ),
+    SearchableSetting(
+      "Show codec on player",
+      null,
+      "Appearance › Player style",
+      "settings/appearance/section/player",
+    ),
     SearchableSetting(
       stringResource(R.string.experiment_settings),
       stringResource(R.string.experiment_settings_desc),
@@ -1976,15 +1991,6 @@ fun getAllSearchableSettings(): List<SearchableSetting> {
       "Appearance",
       "settings/appearance/app_icon",
     ),
-
-    // About Screen - Social & Support Links
-    SearchableSetting("Website", "Visit the Echo Music website", "About", "settings/about"),
-    SearchableSetting("Instagram", "Follow Echo Music on Instagram", "About", "settings/about"),
-    SearchableSetting("X (Twitter)", "Follow Echo Music on X", "About", "settings/about"),
-    SearchableSetting("Buy Me a Coffee", "Support the developer", "About", "settings/about"),
-    SearchableSetting("Patreon", "Support the developer on Patreon", "About", "settings/about"),
-    SearchableSetting("UPI", "Support the developer via UPI", "About", "settings/about"),
-    SearchableSetting("Discord", "Join the Echo Music community", "About", "settings/about"),
   ) +
     listOf(
         SearchableSetting(

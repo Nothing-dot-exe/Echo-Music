@@ -399,15 +399,15 @@ constructor(
       }
 
   init {
-    val result = mutableMapOf<String, Download>()
-    downloadManager.downloadIndex.getDownloads().use { cursor ->
-      while (cursor.moveToNext()) {
-        result[cursor.download.request.id] = cursor.download
-      }
-    }
-    downloads.value = result
-
     scope.launch(Dispatchers.IO) {
+      val result = mutableMapOf<String, Download>()
+      downloadManager.downloadIndex.getDownloads().use { cursor ->
+        while (cursor.moveToNext()) {
+          result[cursor.download.request.id] = cursor.download
+        }
+      }
+      downloads.value = result
+
       result.values.forEach { download ->
         if (download.state == Download.STATE_COMPLETED) {
           val timestamp = if (download.updateTimeMs > 0) download.updateTimeMs else System.currentTimeMillis()

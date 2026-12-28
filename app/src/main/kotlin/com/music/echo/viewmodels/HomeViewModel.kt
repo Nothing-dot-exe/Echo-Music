@@ -433,34 +433,39 @@ constructor(
       QuickPicks.QUICK_PICKS -> {
         val relatedSongs = database.quickPicks().first().eligible()
         val forgotten = database.forgottenFavorites().first().eligible().take(8)
+        val localCombined = (relatedSongs + forgotten).eligible().shuffled().take(20)
 
-        val recentSong = database.events().first().firstOrNull()?.song
-        val ytSimilarSongs = mutableListOf<Song>()
-
-        if (recentSong != null) {
-          val endpoint =
-            YouTube.next(WatchEndpoint(videoId = recentSong.id)).getOrNull()?.relatedEndpoint
-          if (endpoint != null) {
-            YouTube.related(endpoint).onSuccess { page ->
-              page.songs.take(10).forEach { ytSong ->
-                database.song(ytSong.id).first()?.let { localSong ->
-                  if (!hideVideoSongs || !localSong.song.isVideo) {
-                    ytSimilarSongs.add(localSong)
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        val combined = (relatedSongs + forgotten + ytSimilarSongs).eligible().shuffled().take(20)
-
+        // Emit local DB songs immediately so Home renders fast without waiting on network.
         quickPicksSource.value =
-          combined
+          localCombined
             .ifEmpty { relatedSongs.shuffled().take(20) }
             .ifEmpty {
               database.songs(SongSortType.CREATE_DATE, true).first().eligible().shuffled().take(20)
             }
+
+        val recentSong = database.events().first().firstOrNull()?.song
+        if (recentSong != null) {
+          viewModelScope.launch(Dispatchers.IO) {
+            val ytSimilarSongs = mutableListOf<Song>()
+            val endpoint =
+              YouTube.next(WatchEndpoint(videoId = recentSong.id)).getOrNull()?.relatedEndpoint
+            if (endpoint != null) {
+              YouTube.related(endpoint).onSuccess { page ->
+                page.songs.take(10).forEach { ytSong ->
+                  database.song(ytSong.id).first()?.let { localSong ->
+                    if (!hideVideoSongs || !localSong.song.isVideo) {
+                      ytSimilarSongs.add(localSong)
+                    }
+                  }
+                }
+              }
+            }
+            if (ytSimilarSongs.isNotEmpty()) {
+              quickPicksSource.value =
+                (relatedSongs + forgotten + ytSimilarSongs).eligible().shuffled().take(20)
+            }
+          }
+        }
       }
       QuickPicks.LAST_LISTEN -> {
         val song = database.events().first().firstOrNull()?.song
@@ -769,9 +774,7 @@ constructor(
           }
           .onFailure { reportException(it) }
       }
-      if (YouTube.cookie != null) {
-        launch(Dispatchers.IO) { loadAccountPlaylists() }
-      }
+      // Account playlists are already loaded once on startup by the InnerTubeCookieKey observer.
     }
 
     allYtItems.value =
@@ -1096,7 +1099,10 @@ constructor(
       load()
     }
 
-    viewModelScope.launch(Dispatchers.IO) { syncUtils.tryAutoSync() }
+    viewModelScope.launch(Dispatchers.IO) {
+      kotlinx.coroutines.delay(5_000L)
+      syncUtils.tryAutoSync()
+    }
 
     viewModelScope.launch(Dispatchers.IO) {
       context.dataStore.data

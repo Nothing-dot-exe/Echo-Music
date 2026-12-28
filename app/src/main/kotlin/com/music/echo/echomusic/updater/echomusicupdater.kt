@@ -1,10 +1,8 @@
 package echo.music.iad1tya.echomusic.updater
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,8 +60,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavHostController
@@ -109,9 +105,7 @@ data class ChangelogSection(val title: String, val items: List<String>)
 
 const val UPDATE_DOWNLOAD_WORK_NAME = "update_download"
 
-/**
- * Starts (or replaces) the background APK download for [version] via WorkManager.
- */
+/** Starts (or replaces) the background APK download for [version] via WorkManager. */
 fun startUpdateDownload(
   context: Context,
   version: String,
@@ -152,29 +146,24 @@ fun startUpdateDownload(
 }
 
 /**
- * Launches Android's package installer for [file], or redirects to Unknown App Sources settings
- * if the user has not yet granted install permission. Returns true if the installer was launched.
+ * Launches Android's package installer for [file], or redirects to Unknown App Sources settings if
+ * the user has not yet granted install permission. Returns true if the installer was launched.
  */
 fun installApk(context: Context, file: File): Boolean {
-  if (!file.exists()) return false
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-    val intent =
-      Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-        data = Uri.parse("package:${context.packageName}")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      }
-    context.startActivity(intent)
-    return false
-  }
-  val uri = FileProvider.getUriForFile(context, "${context.packageName}.FileProvider", file)
-  val installIntent =
-    Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(uri, "application/vnd.android.package-archive")
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+  val result = installApkWithResult(context, file)
+  val feedbackResId =
+    when (result) {
+      ApkInstallAttemptResult.IN_APP_INSTALL_UNSUPPORTED -> R.string.in_app_install_unavailable_foss
+      ApkInstallAttemptResult.PERMISSION_SETTINGS_UNAVAILABLE -> R.string.open_app_settings_error
+      ApkInstallAttemptResult.INSTALLER_LAUNCH_FAILED -> R.string.install_failed_fallback
+      ApkInstallAttemptResult.FILE_MISSING,
+      ApkInstallAttemptResult.PERMISSION_REQUIRED_SETTINGS_OPENED,
+      ApkInstallAttemptResult.LAUNCHED_INSTALLER -> null
     }
-  ContextCompat.startActivity(context, installIntent, null)
-  return true
+  if (feedbackResId != null) {
+    runCatching { Toast.makeText(context, feedbackResId, Toast.LENGTH_LONG).show() }
+  }
+  return result == ApkInstallAttemptResult.LAUNCHED_INSTALLER
 }
 
 internal fun isWorkForVersion(workInfo: WorkInfo, targetVersion: String): Boolean {
@@ -209,6 +198,7 @@ fun UpdateScreen(navController: NavHostController) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val scope = rememberCoroutineScope()
+  val canInstallInApp = remember(context) { isInAppApkInstallSupported(context) }
   var status by remember {
     mutableStateOf<EchoUpdateStatus>(EchoUpdateStatus.Checking)
   }
@@ -225,50 +215,90 @@ fun UpdateScreen(navController: NavHostController) {
 
   val targetVersion = (status as? EchoUpdateStatus.Available)?.version
 
-  DisposableEffect(lifecycleOwner, targetVersion) {
+  fun handleInstallAttempt(result: ApkInstallAttemptResult, releaseVersion: String?) {
+    when (result) {
+      ApkInstallAttemptResult.IN_APP_INSTALL_UNSUPPORTED -> {
+        scope.launch {
+          snackbarHostState.showSnackbar(
+            context.getString(R.string.in_app_install_unavailable_foss),
+          )
+        }
+        context.safeOpenUri(buildReleasePageUrl(releaseVersion))
+      }
+      ApkInstallAttemptResult.PERMISSION_SETTINGS_UNAVAILABLE -> {
+        scope.launch {
+          snackbarHostState.showSnackbar(context.getString(R.string.open_app_settings_error))
+        }
+      }
+      ApkInstallAttemptResult.INSTALLER_LAUNCH_FAILED -> {
+        scope.launch {
+          snackbarHostState.showSnackbar(context.getString(R.string.install_failed_fallback))
+        }
+      }
+      ApkInstallAttemptResult.FILE_MISSING -> {
+        isDownloadComplete = false
+        downloadedFile = null
+        downloadProgress = 0f
+      }
+      ApkInstallAttemptResult.PERMISSION_REQUIRED_SETTINGS_OPENED,
+      ApkInstallAttemptResult.LAUNCHED_INSTALLER -> Unit
+    }
+  }
+
+  DisposableEffect(lifecycleOwner, targetVersion, canInstallInApp) {
+    if (!canInstallInApp) {
+      isDownloading = false
+      isDownloadComplete = false
+      downloadedFile = null
+      pendingAutoInstall = false
+      downloadProgress = 0f
+      return@DisposableEffect onDispose {}
+    }
+
     val liveData =
       WorkManager.getInstance(context).getWorkInfosForUniqueWorkLiveData(UPDATE_DOWNLOAD_WORK_NAME)
-    val observer = Observer<List<WorkInfo>> { workInfos ->
-      val workInfo = workInfos?.firstOrNull() ?: return@Observer
+    val observer =
+      Observer<List<WorkInfo>> { workInfos ->
+        val workInfo = workInfos?.firstOrNull() ?: return@Observer
 
-      when (workInfo.state) {
-        WorkInfo.State.ENQUEUED,
-        WorkInfo.State.RUNNING -> {
-          if (targetVersion == null || isWorkForVersion(workInfo, targetVersion)) {
-            isDownloading = true
-            isDownloadComplete = false
-            downloadProgress = workInfo.progress.getFloat("progress", 0f)
-          }
-        }
-        WorkInfo.State.SUCCEEDED -> {
-          isDownloading = false
-          val matchesVersion = targetVersion == null || isWorkForVersion(workInfo, targetVersion)
-          val filePath = workInfo.outputData.getString("file_path")
-          val file = filePath?.let(::File)?.takeIf { it.exists() }
-          if (matchesVersion && file != null) {
-            isDownloadComplete = true
-            downloadedFile = file
-            if (pendingAutoInstall) {
-              pendingAutoInstall = false
-              installApk(context, file)
+        when (workInfo.state) {
+          WorkInfo.State.ENQUEUED,
+          WorkInfo.State.RUNNING -> {
+            if (targetVersion == null || isWorkForVersion(workInfo, targetVersion)) {
+              isDownloading = true
+              isDownloadComplete = false
+              downloadProgress = workInfo.progress.getFloat("progress", 0f)
             }
           }
-        }
-        WorkInfo.State.FAILED -> {
-          isDownloading = false
-          pendingAutoInstall = false
-          scope.launch {
-            snackbarHostState.showSnackbar(context.getString(R.string.download_failed))
+          WorkInfo.State.SUCCEEDED -> {
+            isDownloading = false
+            val matchesVersion = targetVersion == null || isWorkForVersion(workInfo, targetVersion)
+            val filePath = workInfo.outputData.getString("file_path")
+            val file = filePath?.let(::File)?.takeIf { it.exists() }
+            if (matchesVersion && file != null) {
+              isDownloadComplete = true
+              downloadedFile = file
+              if (pendingAutoInstall) {
+                pendingAutoInstall = false
+                handleInstallAttempt(installApkWithResult(context, file), targetVersion)
+              }
+            }
           }
+          WorkInfo.State.FAILED -> {
+            isDownloading = false
+            pendingAutoInstall = false
+            scope.launch {
+              snackbarHostState.showSnackbar(context.getString(R.string.download_failed))
+            }
+          }
+          WorkInfo.State.CANCELLED -> {
+            isDownloading = false
+            pendingAutoInstall = false
+            downloadProgress = 0f
+          }
+          else -> {}
         }
-        WorkInfo.State.CANCELLED -> {
-          isDownloading = false
-          pendingAutoInstall = false
-          downloadProgress = 0f
-        }
-        else -> {}
       }
-    }
     liveData.observe(lifecycleOwner, observer)
     onDispose { liveData.removeObserver(observer) }
   }
@@ -398,11 +428,14 @@ fun UpdateScreen(navController: NavHostController) {
                 )
                 AnimatedActionButton(
                   text =
-                    if (isDownloading) "${(downloadProgress * 100).toInt()}%"
+                    if (!canInstallInApp) stringResource(R.string.open_release_page)
+                    else if (isDownloading) "${(downloadProgress * 100).toInt()}%"
                     else if (isDownloadComplete) stringResource(R.string.install)
                     else stringResource(R.string.update_available),
                   onClick = {
-                    if (isDownloadComplete) {
+                    if (!canInstallInApp) {
+                      context.safeOpenUri(buildReleasePageUrl(currentStatus.version))
+                    } else if (isDownloadComplete) {
                       val file = downloadedFile
                       if (file == null || !file.exists()) {
                         isDownloadComplete = false
@@ -410,7 +443,10 @@ fun UpdateScreen(navController: NavHostController) {
                         downloadProgress = 0f
                         return@AnimatedActionButton
                       }
-                      installApk(context, file)
+                      handleInstallAttempt(
+                        installApkWithResult(context, file),
+                        currentStatus.version,
+                      )
                     } else {
                       pendingAutoInstall = true
                       isDownloading = true
@@ -424,7 +460,7 @@ fun UpdateScreen(navController: NavHostController) {
                     }
                   },
                   modifier = Modifier.weight(1f),
-                  enabled = !isDownloading || isDownloadComplete,
+                  enabled = !canInstallInApp || !isDownloading || isDownloadComplete,
                 )
               }
             }
@@ -516,6 +552,14 @@ fun UpdateScreen(navController: NavHostController) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
+                  if (!canInstallInApp) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                      text = stringResource(R.string.in_app_install_unavailable_foss),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
                   Spacer(modifier = Modifier.height(24.dp))
                   if (!currentStatus.imageUrl.isNullOrBlank()) {
                     AsyncImage(
@@ -628,7 +672,7 @@ fun saveUpdateAvailableState(context: Context, available: Boolean) {
 
 fun getAutoUpdateCheckSetting(context: Context): Boolean {
   val sharedPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-  return sharedPrefs.getBoolean(KEY_AUTO_UPDATE_CHECK, true)
+  return sharedPrefs.getBoolean(KEY_AUTO_UPDATE_CHECK, false)
 }
 
 fun saveAutoUpdateCheckSetting(context: Context, enabled: Boolean) {
@@ -640,7 +684,7 @@ const val KEY_UPDATE_NOTIFICATIONS = "update_notifications"
 
 fun getUpdateNotificationsSetting(context: Context): Boolean {
   val sharedPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-  return sharedPrefs.getBoolean(KEY_UPDATE_NOTIFICATIONS, true)
+  return sharedPrefs.getBoolean(KEY_UPDATE_NOTIFICATIONS, false)
 }
 
 fun saveUpdateNotificationsSetting(context: Context, enabled: Boolean) {
@@ -679,8 +723,10 @@ private fun formatGitHubDate(githubDate: String): String =
   }
 
 fun isNewerVersion(latestVersion: String, currentVersion: String): Boolean {
-  val latestVersionClean = latestVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
-  val currentVersionClean = currentVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
+  val latestVersionClean =
+    latestVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
+  val currentVersionClean =
+    currentVersion.removePrefix("b").removePrefix("v").substringBefore("-").trim()
 
   val latestParts = latestVersionClean.split(".").map { it.toIntOrNull() ?: 0 }
   val currentParts = currentVersionClean.split(".").map { it.toIntOrNull() ?: 0 }

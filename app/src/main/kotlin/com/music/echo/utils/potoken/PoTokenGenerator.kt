@@ -25,22 +25,9 @@ class PoTokenGenerator {
   private var webPoTokenGenerator: PoTokenWebView? = null
 
   fun initialize() {
-    if (!webViewSupported || webViewBadImpl) return
-    kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) {
-      try {
-        webPoTokenGenLock.withLock {
-          if (webPoTokenGenerator == null) {
-            Timber.tag(TAG).d("Pre-initializing PoTokenWebView in background...")
-            webPoTokenSessionId = "init-" + System.currentTimeMillis()
-            webPoTokenGenerator =
-              PoTokenWebView.getNewPoTokenGenerator(CipherDeobfuscator.appContext)
-            webPoTokenStreamingPot = webPoTokenGenerator!!.generatePoToken(webPoTokenSessionId!!)
-          }
-        }
-      } catch (e: Exception) {
-        Timber.tag(TAG).e(e, "Failed to pre-initialize PoTokenWebView")
-      }
-    }
+    // Lazy-initialized in getWebClientPoToken() when playback actually needs a PoToken.
+    // Creating a Chromium WebView on Dispatchers.Main during App.onCreate() stalls cold start
+    // and wastes a token generated with a dummy sessionId that is discarded on first playback.
   }
 
   fun getWebClientPoToken(videoId: String, sessionId: String): PoTokenResult? {

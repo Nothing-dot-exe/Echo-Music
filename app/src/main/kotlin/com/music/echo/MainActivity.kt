@@ -210,7 +210,6 @@ import echo.music.iad1tya.ui.menu.YouTubeSongMenu
 import echo.music.iad1tya.ui.player.BottomSheetPlayer
 import echo.music.iad1tya.ui.screens.Screens
 import echo.music.iad1tya.ui.screens.SettingDialoge
-import echo.music.iad1tya.ui.screens.WelcomeDialog
 import echo.music.iad1tya.ui.screens.navigationBuilder
 import echo.music.iad1tya.ui.screens.settings.DarkMode
 import echo.music.iad1tya.ui.screens.settings.NavigationTab
@@ -250,11 +249,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import nl.dionsegijn.konfetti.compose.KonfettiView
-import nl.dionsegijn.konfetti.compose.OnParticleSystemUpdateListener
-import nl.dionsegijn.konfetti.core.Party
-import nl.dionsegijn.konfetti.core.Position
-import nl.dionsegijn.konfetti.core.emitter.Emitter
 import timber.log.Timber
 
 val EmphasizedEasing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
@@ -402,10 +396,13 @@ class MainActivity : ComponentActivity() {
     installSplashScreen()
     super.onCreate(savedInstanceState)
 
-    try {
-      startService(Intent(this, echo.music.iad1tya.playback.MusicService::class.java))
-    } catch (e: Exception) {
-      timber.log.Timber.e(e, "Failed to pre-start MusicService for warmup")
+    // Defer MusicService warmup until after the first frame so cold start stays smooth.
+    window.decorView.post {
+      try {
+        startService(Intent(this, echo.music.iad1tya.playback.MusicService::class.java))
+      } catch (e: Exception) {
+        timber.log.Timber.e(e, "Failed to pre-start MusicService for warmup")
+      }
     }
 
     window.decorView.layoutDirection = View.LAYOUT_DIRECTION_LTR
@@ -580,101 +577,10 @@ class MainActivity : ComponentActivity() {
       }
     }
 
+    // Automatic upstream update checks/popups are disabled so original Echo Music APKs
+    // never overwrite this custom "Music" build.
     LaunchedEffect(Unit) {
-      val prefs = context.dataStore.data.first()
-
-      if (getAutoUpdateCheckSetting(context)) {
-
-        delay(2000L)
-        checkForUpdate(
-          context = context,
-          onSuccess = { latestVersion, isAvailable, changelog, size, _, description, _, apkUrl ->
-            val currentVersion = BuildConfig.VERSION_NAME
-            Log.d(
-              "UpdateCheck",
-              "Startup check success. Latest: $latestVersion, Current: $currentVersion, isAvailable: $isAvailable",
-            )
-            saveUpdateAvailableState(context, isAvailable)
-
-            if (isAvailable) {
-              availableUpdateVersion = latestVersion
-              availableUpdateChangelog = changelog
-              availableUpdateDescription = description
-              availableUpdateApkUrl = apkUrl
-              availableUpdateSize = size
-              showUpdateDialog = true
-            }
-
-            if (isAvailable && getUpdateNotificationsSetting(context)) {
-              Log.d("UpdateCheck", "Posting update notification for $latestVersion")
-              UpdateNotificationHelper.showUpdateNotification(context, latestVersion)
-            }
-          },
-          onError = { Log.e("UpdateCheck", "Startup check failed") },
-        )
-      }
-    }
-
-    val HasShownBirthdayNotificationKey = remember {
-      androidx.datastore.preferences.core.booleanPreferencesKey("has_shown_birthday_notification")
-    }
-    LaunchedEffect(Unit) {
-      val today = java.time.LocalDate.now()
-      if (today.month == java.time.Month.OCTOBER && today.dayOfMonth == 14) {
-        val prefs = context.dataStore.data.first()
-        val hasShown = prefs[HasShownBirthdayNotificationKey] ?: false
-        if (!hasShown) {
-          if (
-            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
-              androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.POST_NOTIFICATIONS,
-              ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-          ) {
-
-            val channelId = "birthday_channel"
-            val notificationManager =
-              context.getSystemService(android.app.NotificationManager::class.java)
-
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-              val channel =
-                android.app.NotificationChannel(
-                  channelId,
-                  "Birthday",
-                  android.app.NotificationManager.IMPORTANCE_HIGH,
-                )
-              notificationManager.createNotificationChannel(channel)
-            }
-
-            val bitmap =
-              android.graphics.BitmapFactory.decodeResource(
-                context.resources,
-                R.drawable.birthday_image,
-              )
-
-            val notification =
-              androidx.core.app.NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(R.drawable.echomusicnotification) // Use correct transparent echo icon
-                .setContentTitle("Happy Birthday Aditya!")
-                .setContentText("Today is the developer's birthday!")
-                .setLargeIcon(bitmap)
-                .setStyle(
-                  androidx.core.app.NotificationCompat.BigPictureStyle()
-                    .bigPicture(bitmap)
-                    .bigLargeIcon(null as android.graphics.Bitmap?),
-                )
-                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .build()
-
-            notificationManager.notify(1014, notification)
-
-            context.dataStore.edit { preferences ->
-              preferences[HasShownBirthdayNotificationKey] = true
-            }
-          }
-        }
-      }
+      saveUpdateAvailableState(context, false)
     }
 
     LaunchedEffect(enableHighRefreshRate) {
@@ -1166,16 +1072,6 @@ class MainActivity : ComponentActivity() {
         var sharedSong: SongItem? by remember { mutableStateOf(null) }
         val snackbarHostState = remember { SnackbarHostState() }
         var showSettingDialoge by remember { mutableStateOf(false) }
-
-        var showWelcomeDialog by remember { mutableStateOf(false) }
-
-        LaunchedEffect(Unit) {
-          val prefs = context.dataStore.data.first()
-          val lastOpened = prefs[echo.music.iad1tya.constants.LastOpenedVersionCodeKey] ?: -1
-          if (lastOpened < BuildConfig.VERSION_CODE) {
-            showWelcomeDialog = true
-          }
-        }
 
         LaunchedEffect(Unit) {
           val activeIntent = pendingIntent ?: intent
@@ -2099,74 +1995,6 @@ class MainActivity : ComponentActivity() {
                 navController.navigate(route)
               },
               homeViewModel = homeViewModel,
-            )
-          }
-
-          if (showWelcomeDialog) {
-            WelcomeDialog(
-              onDismissRequest = {
-                showWelcomeDialog = false
-                coroutineScope.launch {
-                  context.dataStore.edit {
-                    it[echo.music.iad1tya.constants.LastOpenedVersionCodeKey] =
-                      BuildConfig.VERSION_CODE
-                  }
-                }
-              },
-            )
-          }
-
-          var showPartyBomb by remember {
-            val today = java.time.LocalDate.now()
-            mutableStateOf(today.month == java.time.Month.OCTOBER && today.dayOfMonth == 14)
-          }
-          if (showPartyBomb) {
-            val parties = remember {
-              listOf(
-                Party(
-                  speed = 30f,
-                  maxSpeed = 70f,
-                  damping = 0.9f,
-                  angle = 270,
-                  spread = 60,
-                  colors = listOf(0xfce18a, 0xff726d, 0xf4306d, 0xb48def),
-                  emitter = Emitter(duration = 300, TimeUnit.MILLISECONDS).max(300),
-                  position = Position.Relative(0.5, 1.0),
-                ),
-                Party(
-                  speed = 30f,
-                  maxSpeed = 70f,
-                  damping = 0.9f,
-                  angle = 315,
-                  spread = 45,
-                  colors = listOf(0xfce18a, 0xff726d, 0xf4306d, 0xb48def),
-                  emitter = Emitter(duration = 300, TimeUnit.MILLISECONDS).max(300),
-                  position = Position.Relative(0.0, 1.0),
-                ),
-                Party(
-                  speed = 30f,
-                  maxSpeed = 70f,
-                  damping = 0.9f,
-                  angle = 225,
-                  spread = 45,
-                  colors = listOf(0xfce18a, 0xff726d, 0xf4306d, 0xb48def),
-                  emitter = Emitter(duration = 300, TimeUnit.MILLISECONDS).max(300),
-                  position = Position.Relative(1.0, 1.0),
-                ),
-              )
-            }
-            KonfettiView(
-              modifier = Modifier.fillMaxSize(),
-              parties = parties,
-              updateListener =
-                object : OnParticleSystemUpdateListener {
-                  override fun onParticleSystemEnded(
-                    system: nl.dionsegijn.konfetti.core.PartySystem,
-                    activeSystems: Int,
-                  ) {
-                    if (activeSystems == 0) showPartyBomb = false
-                  }
-                },
             )
           }
         }

@@ -28,7 +28,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
@@ -312,21 +311,6 @@ fun SettingDialoge(
             ),
           ),
       )
-
-      // Footer Links
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-      ) {
-        Text(
-          text = "Just vibe to the music — the dev's got the rest handled.",
-          style = MaterialTheme.typography.bodySmall,
-          color = onSecondaryColor,
-          modifier = Modifier.padding(4.dp),
-          textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        )
-      }
     }
   }
 }

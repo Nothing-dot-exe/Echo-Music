@@ -1,5 +1,6 @@
 package echo.music.iad1tya.echomusic.component
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,19 +26,23 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import echo.music.iad1tya.R
+import echo.music.iad1tya.echomusic.updater.ApkInstallAttemptResult
 import echo.music.iad1tya.echomusic.updater.ChangelogSection
 import echo.music.iad1tya.echomusic.updater.UPDATE_DOWNLOAD_WORK_NAME
-import echo.music.iad1tya.echomusic.updater.installApk
+import echo.music.iad1tya.echomusic.updater.buildReleasePageUrl
+import echo.music.iad1tya.echomusic.updater.installApkWithResult
+import echo.music.iad1tya.echomusic.updater.isInAppApkInstallSupported
 import echo.music.iad1tya.echomusic.updater.isWorkForVersion
 import echo.music.iad1tya.echomusic.updater.startUpdateDownload
 import echo.music.iad1tya.ui.utils.parseMarkdownToSections
 import echo.music.iad1tya.ui.utils.parseSimpleMarkdown
+import echo.music.iad1tya.ui.utils.safeOpenUri
 import java.io.File
 import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
 
 /**
- * Displays a dialog informing the user that a newer version of the application is available,
- * with built-in one-tap APK download, progress tracking, and installation.
+ * Displays a dialog informing the user that a newer version of the application is available, with
+ * built-in one-tap APK download, progress tracking, and installation.
  *
  * @param version The latest version tag or display string.
  * @param changelog Pre-parsed structured changelog sections, if available.
@@ -58,59 +63,99 @@ fun UpdateAvailableDialog(
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val canInstallInApp = remember(context) { isInAppApkInstallSupported(context) }
   var isDownloading by remember { mutableStateOf(false) }
   var downloadProgress by remember { mutableFloatStateOf(0f) }
   var downloadedFile by remember { mutableStateOf<File?>(null) }
   var downloadFailed by remember { mutableStateOf(false) }
   var pendingAutoInstall by remember { mutableStateOf(false) }
 
-  DisposableEffect(lifecycleOwner, version) {
+  fun handleInstallResult(result: ApkInstallAttemptResult) {
+    when (result) {
+      ApkInstallAttemptResult.IN_APP_INSTALL_UNSUPPORTED -> {
+        runCatching {
+          Toast.makeText(context, R.string.in_app_install_unavailable_foss, Toast.LENGTH_LONG)
+            .show()
+        }
+        context.safeOpenUri(buildReleasePageUrl(version))
+        onDismiss()
+      }
+      ApkInstallAttemptResult.PERMISSION_SETTINGS_UNAVAILABLE -> {
+        runCatching {
+          Toast.makeText(context, R.string.open_app_settings_error, Toast.LENGTH_LONG).show()
+        }
+      }
+      ApkInstallAttemptResult.INSTALLER_LAUNCH_FAILED -> {
+        runCatching {
+          Toast.makeText(context, R.string.install_failed_fallback, Toast.LENGTH_LONG).show()
+        }
+      }
+      ApkInstallAttemptResult.FILE_MISSING -> {
+        downloadedFile = null
+        downloadProgress = 0f
+      }
+      ApkInstallAttemptResult.PERMISSION_REQUIRED_SETTINGS_OPENED,
+      ApkInstallAttemptResult.LAUNCHED_INSTALLER -> Unit
+    }
+  }
+
+  DisposableEffect(lifecycleOwner, version, canInstallInApp) {
+    if (!canInstallInApp) {
+      isDownloading = false
+      downloadedFile = null
+      downloadFailed = false
+      pendingAutoInstall = false
+      downloadProgress = 0f
+      return@DisposableEffect onDispose {}
+    }
+
     val liveData =
       WorkManager.getInstance(context).getWorkInfosForUniqueWorkLiveData(UPDATE_DOWNLOAD_WORK_NAME)
-    val observer = Observer<List<WorkInfo>> { workInfos ->
-      val workInfo = workInfos?.firstOrNull() ?: return@Observer
-      when (workInfo.state) {
-        WorkInfo.State.ENQUEUED,
-        WorkInfo.State.RUNNING -> {
-          if (isWorkForVersion(workInfo, version)) {
-            isDownloading = true
-            downloadFailed = false
-            downloadProgress = workInfo.progress.getFloat("progress", 0f)
-          }
-        }
-        WorkInfo.State.SUCCEEDED -> {
-          isDownloading = false
-          val filePath = workInfo.outputData.getString("file_path")
-          val file = filePath?.let(::File)?.takeIf { it.exists() }
-          if (isWorkForVersion(workInfo, version) && file != null) {
-            downloadedFile = file
-            downloadFailed = false
-            if (pendingAutoInstall) {
-              pendingAutoInstall = false
-              installApk(context, file)
+    val observer =
+      Observer<List<WorkInfo>> { workInfos ->
+        val workInfo = workInfos?.firstOrNull() ?: return@Observer
+        when (workInfo.state) {
+          WorkInfo.State.ENQUEUED,
+          WorkInfo.State.RUNNING -> {
+            if (isWorkForVersion(workInfo, version)) {
+              isDownloading = true
+              downloadFailed = false
+              downloadProgress = workInfo.progress.getFloat("progress", 0f)
             }
           }
-        }
-        WorkInfo.State.FAILED -> {
-          if (isWorkForVersion(workInfo, version)) {
+          WorkInfo.State.SUCCEEDED -> {
+            isDownloading = false
+            val filePath = workInfo.outputData.getString("file_path")
+            val file = filePath?.let(::File)?.takeIf { it.exists() }
+            if (isWorkForVersion(workInfo, version) && file != null) {
+              downloadedFile = file
+              downloadFailed = false
+              if (pendingAutoInstall) {
+                pendingAutoInstall = false
+                handleInstallResult(installApkWithResult(context, file))
+              }
+            }
+          }
+          WorkInfo.State.FAILED -> {
+            if (isWorkForVersion(workInfo, version)) {
+              isDownloading = false
+              pendingAutoInstall = false
+              downloadFailed = true
+            }
+          }
+          WorkInfo.State.CANCELLED -> {
             isDownloading = false
             pendingAutoInstall = false
-            downloadFailed = true
+            downloadProgress = 0f
           }
+          else -> {}
         }
-        WorkInfo.State.CANCELLED -> {
-          isDownloading = false
-          pendingAutoInstall = false
-          downloadProgress = 0f
-        }
-        else -> {}
       }
-    }
     liveData.observe(lifecycleOwner, observer)
     onDispose { liveData.removeObserver(observer) }
   }
 
-  val isDownloadComplete = downloadedFile?.exists() == true
+  val isDownloadComplete = canInstallInApp && downloadedFile?.exists() == true
 
   val cardShape =
     AbsoluteSmoothCornerShape(
@@ -263,7 +308,13 @@ fun UpdateAvailableDialog(
           }
         }
 
-        if (isDownloading) {
+        if (!canInstallInApp) {
+          Text(
+            text = stringResource(R.string.in_app_install_unavailable_foss),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else if (isDownloading) {
           Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -310,23 +361,28 @@ fun UpdateAvailableDialog(
           }
           Spacer(modifier = Modifier.width(8.dp))
           Button(
-            enabled = !isDownloading,
+            enabled = !canInstallInApp || !isDownloading,
             onClick = {
-              val readyFile = downloadedFile
-              if (readyFile != null && readyFile.exists()) {
-                installApk(context, readyFile)
+              if (!canInstallInApp) {
+                context.safeOpenUri(buildReleasePageUrl(version))
+                onDismiss()
               } else {
-                downloadedFile = null
-                downloadFailed = false
-                downloadProgress = 0f
-                isDownloading = true
-                pendingAutoInstall = true
-                startUpdateDownload(
-                  context = context,
-                  version = version,
-                  apkUrl = apkUrl,
-                  fileSize = size,
-                )
+                val readyFile = downloadedFile
+                if (readyFile != null && readyFile.exists()) {
+                  handleInstallResult(installApkWithResult(context, readyFile))
+                } else {
+                  downloadedFile = null
+                  downloadFailed = false
+                  downloadProgress = 0f
+                  isDownloading = true
+                  pendingAutoInstall = true
+                  startUpdateDownload(
+                    context = context,
+                    version = version,
+                    apkUrl = apkUrl,
+                    fileSize = size,
+                  )
+                }
               }
             },
             shape = actionShape,
@@ -334,6 +390,7 @@ fun UpdateAvailableDialog(
             Text(
               text =
                 when {
+                  !canInstallInApp -> stringResource(R.string.open_release_page)
                   isDownloading -> "${(downloadProgress * 100).toInt()}%"
                   isDownloadComplete -> stringResource(R.string.install)
                   else -> stringResource(R.string.update_available)

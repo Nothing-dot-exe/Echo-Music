@@ -77,9 +77,7 @@ fun SettingsScreen(
   highlightKey: String? = null,
 ) {
   val context = LocalContext.current
-  val isUpdateAvailable =
-    getUpdateAvailableState(context) &&
-      echo.music.iad1tya.echomusic.updater.getAutoUpdateCheckSetting(context)
+  val isUpdateAvailable = false
 
   var searchQuery by rememberSaveable { mutableStateOf("") }
   var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.ALL) }
